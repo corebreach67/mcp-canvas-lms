@@ -86,6 +86,21 @@ docker run -d \
   ghcr.io/dmontgomery40/mcp-canvas-lms:latest
 ```
 
+### Option 4: HTTP + Server-Sent Events (SSE)
+
+The server can also run over HTTP for environments that require network sockets instead of stdio.
+
+1. Export your Canvas credentials as usual and set `MCP_TRANSPORT=sse`.
+2. (Optional) Customize the endpoints with:
+   - `MCP_SSE_PORT` (default `3000`)
+   - `MCP_SSE_STREAM_PATH` (default `/mcp/sse`)
+   - `MCP_SSE_POST_PATH` (default `/mcp/messages`)
+3. Start the process with `canvas-mcp-server` (or `npm run dev:watch`).
+4. Open a streaming connection with `GET http://localhost:3000/mcp/sse`. The first SSE event named `endpoint` tells the client which relative URL to `POST` JSON-RPC messages to (it includes the session ID automatically).
+5. Send JSON-RPC payloads to that URL using `POST` with `Content-Type: application/json`. The session can also be provided via the `x-session-id` header if needed.
+
+This mode mirrors the stdio behavior but makes the MCP server reachable over HTTP-based transports and load balancers.
+
 ## 💼 Account Admin Workflow Examples
 
 ### Create a New Course (FIXED!)
