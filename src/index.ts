@@ -4,6 +4,9 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   CallToolRequestSchema,
   ListResourcesRequestSchema,
@@ -33,6 +36,7 @@ import {
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
+import http, { IncomingMessage, ServerResponse } from "http";
 
 // Enhanced tools list with all student-focused endpoints
 const TOOLS: Tool[] = [
@@ -1464,11 +1468,104 @@ class CanvasMCPServer {
     });
   }
 
+  async startWithTransport(transport: Transport, description: string): Promise<void> {
+    await this.server.connect(transport);
+    console.error(`${this.config.name} running on ${description}`);
+  }
+
   async run(): Promise<void> {
     const transport = new StdioServerTransport();
-    await this.server.connect(transport);
-    console.error(`${this.config.name} running on stdio`);
+    await this.startWithTransport(transport, "stdio");
   }
+}
+
+type SSEPostRequest = IncomingMessage & { auth?: AuthInfo };
+type SSEConnection = {
+  transport: SSEServerTransport;
+  server: CanvasMCPServer;
+};
+
+async function runSSEServer(config: MCPServerConfig): Promise<void> {
+  const port = parseInt(process.env.MCP_SSE_PORT || '3000', 10);
+  const streamPath = process.env.MCP_SSE_STREAM_PATH || '/mcp/sse';
+  const postPath = process.env.MCP_SSE_POST_PATH || '/mcp/messages';
+  const connections = new Map<string, SSEConnection>();
+
+  const httpServer = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    if (!req.url) {
+      res.writeHead(400).end('Missing URL');
+      return;
+    }
+
+    const requestUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+    if (req.method === 'GET' && requestUrl.pathname === streamPath) {
+      const canvasServer = new CanvasMCPServer(config);
+      const transport = new SSEServerTransport(postPath, res);
+      connections.set(transport.sessionId, { transport, server: canvasServer });
+
+      transport.onclose = () => {
+        connections.delete(transport.sessionId);
+      };
+
+      transport.onerror = (error) => {
+        console.error(`SSE transport error for session ${transport.sessionId}:`, error);
+      };
+
+      try {
+        await canvasServer.startWithTransport(transport, `sse session ${transport.sessionId}`);
+      } catch (error) {
+        connections.delete(transport.sessionId);
+        console.error('Failed to establish SSE connection:', error);
+        if (!res.headersSent) {
+          res.writeHead(500).end('Failed to establish SSE connection');
+        } else {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && requestUrl.pathname === postPath) {
+      const sessionId = requestUrl.searchParams.get('sessionId') || (req.headers['x-session-id'] as string | undefined);
+      if (!sessionId) {
+        res.writeHead(400).end('Missing sessionId');
+        return;
+      }
+
+      const connection = connections.get(sessionId);
+      if (!connection) {
+        res.writeHead(404).end('Unknown session');
+        return;
+      }
+
+      try {
+        await connection.transport.handlePostMessage(req as SSEPostRequest, res);
+      } catch (error) {
+        console.error(`Error handling POST message for session ${sessionId}:`, error);
+        if (!res.writableEnded) {
+          res.writeHead(500).end('Failed to process message');
+        }
+      }
+      return;
+    }
+
+    res.writeHead(404).end('Not Found');
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.on('error', (error) => {
+      console.error('SSE HTTP server error:', error);
+      reject(error);
+    });
+
+    httpServer.listen(port, () => {
+      console.error(
+        `Canvas MCP SSE server listening on port ${port} (stream path: ${streamPath}, post path: ${postPath})`
+      );
+      resolve();
+    });
+  });
 }
 
 // Main entry point with enhanced configuration
@@ -1525,9 +1622,18 @@ async function main() {
     }
   };
 
+  const transportMode = (process.env.MCP_TRANSPORT || 'stdio').toLowerCase();
+
   try {
-    const server = new CanvasMCPServer(config);
-    await server.run();
+    if (transportMode === 'sse') {
+      console.error('Starting Canvas MCP server in SSE mode');
+      await runSSEServer(config);
+    } else if (transportMode === 'stdio') {
+      const server = new CanvasMCPServer(config);
+      await server.run();
+    } else {
+      throw new Error(`Unsupported MCP_TRANSPORT value: ${transportMode}`);
+    }
   } catch (error) {
     console.error("Fatal error:", error);
     process.exit(1);
